@@ -10,10 +10,13 @@
 //     while momentum persists, not by one large order;
 //   * curve fees near 1.25% a side plus a fixed tx fee per order, so a
 //     round trip needs a real move and churn for its own sake is a leak.
-// Capital target: most of the 10 SOL working most of the time, split
-// across the strongest live flows, with winners pyramided harder than
-// fresh entries and losers cut on a trailing stop before one coin can
-// do outsized damage. The final window is fresh chain data, so every
+// Capital target: most of the 10 SOL working most of the time, but only
+// behind flows strong enough to clear a high composite bar — local
+// replay showed indiscriminate momentum churn loses several SOL to
+// fees, while a selective, large, patient version of the same signals
+// (pyramid adds even into shallow drawdowns, wide stops, profits left
+// to run toward graduation) is where the payoff lives. The final
+// window is fresh chain data, so every
 // signal here is computed from the stream itself (price velocity, buy
 // flow share, reserve growth); nothing is fitted to specific coins.
 //
@@ -124,35 +127,39 @@ interface Cfg {
   ddDerisk: number; // drawdown from peak equity where sizing halves
   ddHalt: number; // drawdown where we flatten and trade tiny
   minBuySol: number; // smallest worthwhile buy (fee awareness)
+  minScore: number; // composite flow score a fresh entry must clear
+  entryMode: string; // 'momentum' | 'dip' | 'grad'
   slippageBps: number;
 }
 
 const DEFAULT_CFG: Cfg = {
-  minReserveSol: 3,
-  maxReserveSol: 62,
-  minTrades: 8,
-  minBuyShare: 0.62,
-  minVelocity: 0.10,
-  maxVelocity: 1.6,
-  flowWindowSlots: 900,
-  velWindowSlots: 900,
+  minReserveSol: 10,
+  maxReserveSol: 48,
+  minTrades: 30,
+  minBuyShare: 0.8,
+  minVelocity: 0.12,
+  maxVelocity: 0.9,
+  flowWindowSlots: 1200,
+  velWindowSlots: 1200,
   freshSlots: 240,
-  entryFrac: 0.16,
-  maxPosFrac: 0.42,
+  entryFrac: 0.45,
+  maxPosFrac: 0.65,
   pyramidEveryBatches: 1,
-  pyramidMinGain: -0.04,
-  stopLoss: -0.22,
-  trailStop: 0.30,
-  trailArmGain: 0.35,
-  takeProfit1: 0.9,
-  takeProfit2: 2.2,
-  staleSlots: 1500,
-  maxHoldSlots: 14000,
-  rotateScoreRatio: 1.8,
-  ddDerisk: 0.22,
-  ddHalt: 0.36,
-  minBuySol: 0.03,
-  slippageBps: 2500,
+  pyramidMinGain: -0.22,
+  stopLoss: -0.38,
+  trailStop: 0.35,
+  trailArmGain: 0.8,
+  takeProfit1: 1.5,
+  takeProfit2: 3.2,
+  staleSlots: 4000,
+  maxHoldSlots: 30000,
+  rotateScoreRatio: 3,
+  ddDerisk: 0.2,
+  ddHalt: 0.34,
+  minBuySol: 0.05,
+  minScore: 0.45,
+  entryMode: 'momentum',
+  slippageBps: 300,
 };
 
 function loadCfg(): Cfg {
@@ -190,6 +197,8 @@ interface Coin {
   // position bookkeeping (only meaningful while held)
   entrySlot: number;
   peakPrice: number;
+  peakSeenPrice: number;
+  peakReserveSol: number;
   tpStage: number;
   lastBuyBatch: number;
   lastOrderBatch: number;
@@ -226,6 +235,8 @@ function getCoin(mint: string, slot: number): Coin {
       users: new Set(),
       entrySlot: -1,
       peakPrice: 0,
+      peakSeenPrice: 0,
+      peakReserveSol: 0,
       tpStage: 0,
       lastBuyBatch: -1000,
       lastOrderBatch: -1000,
@@ -380,10 +391,10 @@ function decide(batch: Batch): Order[] {
     else if (gain >= CFG.trailArmGain && c.peakPrice > 0 && c.price < c.peakPrice * (1 - CFG.trailStop)) sellFrac = 1;
     else if (slot - c.lastTradeSlot > CFG.staleSlots && gain < 0.15) sellFrac = 1;
     else if (heldSlots > CFG.maxHoldSlots) sellFrac = 1;
-    else if (sig.buyShare < 0.3 && sig.flowSol > 8 && gain < 0.1 && heldSlots > 300) sellFrac = 1;
+    else if (sig.buyShare < 0.25 && sig.flowSol > 15 && gain < 0 && heldSlots > 300) sellFrac = 1;
     else if (c.realReserveSol > 80 && gain > 0.5) sellFrac = 0.7; // bank most before migration
-    else if (gain >= CFG.takeProfit2 && c.tpStage < 2) { sellFrac = 0.5; c.tpStage = 2; }
-    else if (gain >= CFG.takeProfit1 && c.tpStage < 1) { sellFrac = 0.4; c.tpStage = 1; }
+    else if (gain >= CFG.takeProfit2 && c.tpStage < 2) { sellFrac = 0.6; c.tpStage = 2; }
+    else if (gain >= CFG.takeProfit1 && c.tpStage < 1) { sellFrac = 0.6; c.tpStage = 1; }
     if (sellFrac <= 0) continue;
     const tokens = sellFrac >= 1 ? pos.tokens : (pos.tokens * BigInt(Math.round(sellFrac * 100))) / 100n;
     if (tokens <= 0n) continue;
@@ -393,7 +404,7 @@ function decide(batch: Batch): Order[] {
     pendingSell.add(mint);
     c.lastOrderBatch = batchSeq;
     if (sellFrac >= 1) {
-      c.cooldownUntilBatch = batchSeq + 40;
+      c.cooldownUntilBatch = batchSeq + 200;
       slotsFree += 1; // slot frees when the fill lands; rotation below is conservative anyway
     }
   }
@@ -409,10 +420,30 @@ function decide(batch: Batch): Order[] {
     if (slot - c.lastTradeSlot > CFG.freshSlots) continue;
     if (c.realReserveSol < CFG.minReserveSol || c.realReserveSol > CFG.maxReserveSol) continue;
     const sig = signal(c, slot);
-    if (sig.buyShare < minBuyShare) continue;
-    if (sig.velocity < minVelocity || sig.velocity > CFG.maxVelocity) continue;
     if (maxBuySol(c) < CFG.minBuySol) continue;
-    cands.push({ c, sig });
+    if (CFG.entryMode === 'dip') {
+      // Established coin, price well off its peak, selling exhausting:
+      // buy the dislocation, not the chase.
+      const offPeak = c.peakSeenPrice > 0 ? c.price / c.peakSeenPrice : 1;
+      if (offPeak > 0.62) continue;
+      if (sig.velocity < -0.9 || sig.velocity > 0.25) continue;
+      if (sig.buyShare < 0.42) continue;
+      if (c.users.size < 40) continue;
+      const dipScore = (0.62 - offPeak) * (0.5 + sig.buyShare) * Math.min(1, sig.flowSol / 20);
+      cands.push({ c, sig: { ...sig, score: dipScore } });
+    } else if (CFG.entryMode === 'grad') {
+      // Late-curve flow: reserve already most of the way to graduation
+      // and still being bought; ride the completion close.
+      if (sig.buyShare < 0.6) continue;
+      if (sig.velocity < 0.02) continue;
+      const gradScore = (c.realReserveSol / 85) * sig.buyShare * Math.min(1, sig.flowSol / 30);
+      cands.push({ c, sig: { ...sig, score: gradScore } });
+    } else {
+      if (sig.buyShare < minBuyShare) continue;
+      if (sig.velocity < minVelocity || sig.velocity > CFG.maxVelocity) continue;
+      if (sig.score < CFG.minScore && !breadthBehind) continue;
+      cands.push({ c, sig });
+    }
   }
   cands.sort((a, b) => b.sig.score - a.sig.score);
 
@@ -430,14 +461,14 @@ function decide(batch: Batch): Order[] {
       const score = signal(c, slot).score;
       if (!weakest || score < weakest.score) weakest = { c, score, gain };
     }
-    if (weakest && weakest.gain < 0.12 && cands[0].sig.score > Math.max(weakest.score, 0.02) * CFG.rotateScoreRatio) {
+    if (weakest && weakest.gain < 0 && cands[0].sig.score > Math.max(weakest.score, 0.02) * CFG.rotateScoreRatio) {
       const pos = positions.get(weakest.c.mint);
       if (pos && pos.tokens > 0n) {
         const id = nextId();
         orders.push({ side: 'sell', client_id: id, mint: weakest.c.mint, token_amount: pos.tokens.toString(), max_slippage_bps: CFG.slippageBps });
         pending.set(id, { mint: weakest.c.mint, side: 'sell', lamports: 0n });
         pendingSell.add(weakest.c.mint);
-        weakest.c.cooldownUntilBatch = batchSeq + 40;
+        weakest.c.cooldownUntilBatch = batchSeq + 200;
       }
     }
   }
@@ -461,7 +492,7 @@ function decide(batch: Batch): Order[] {
     if (gain < CFG.pyramidMinGain) continue;
     if (slot - c.lastTradeSlot > CFG.freshSlots) continue;
     const sig = signal(c, slot);
-    if (sig.buyShare < 0.5 && gain < 0.4) continue;
+    if (sig.buyShare < 0.55 && gain < 0.4) continue;
     const pos = positions.get(c.mint);
     if (!pos) continue;
     const costSol = Number(pos.costLamports) / SOL;
@@ -536,6 +567,8 @@ function applyBatch(batch: Batch): void {
       c.lastTradeSlot = e.slot;
       if (c.users.size < 400) c.users.add(e.user);
       setReserves(c, e.virtual_quote_reserves, e.virtual_token_reserves, e.real_quote_reserves);
+      if (c.price > c.peakSeenPrice) c.peakSeenPrice = c.price;
+      if (c.realReserveSol > c.peakReserveSol) c.peakReserveSol = c.realReserveSol;
       const sol = Number(BigInt(e.quote_amount)) / SOL;
       c.flow.push({
         slot: e.slot,
